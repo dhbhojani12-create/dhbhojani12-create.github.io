@@ -57,6 +57,15 @@ textarea{width:100%;resize:vertical;min-height:56px;font-family:ui-monospace,mon
 ol{margin:0;padding:8px 0 0;border-top:1px solid var(--line);list-style:none;max-height:200px;overflow:auto;font-variant-numeric:tabular-nums}
 ol li{display:grid;grid-template-columns:3ch 1fr 1fr;gap:10px}
 ol li span:first-child{color:var(--muted)}
+#fsBar{display:none}
+body.fs{overflow:hidden}
+body.fs .wrap{padding:0;max-width:none}
+body.fs h1,body.fs .panel{display:none}
+body.fs .layout{display:block}
+body.fs .stage{position:fixed;inset:0;z-index:15;max-width:none;background:var(--bg);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:env(safe-area-inset-top,0px) max(10px,env(safe-area-inset-right,0px)) env(safe-area-inset-bottom,0px) max(10px,env(safe-area-inset-left,0px))}
+body.fs .board,body.fs .player,body.fs #fsBar{width:min(100%,calc(100vh - 140px));width:min(100%,calc(100dvh - 140px));flex:none}
+body.fs #fsBar{display:flex;gap:8px;align-items:center;justify-content:space-between;font:700 1rem/1.2 var(--display)}
+body.fs #fsBar .row{flex-wrap:nowrap;flex:none}
 #promo{position:fixed;inset:0;background:rgba(0,0,0,.55);display:grid;place-items:center;z-index:20}
 #promo div{background:var(--panel);border-radius:10px;padding:14px;display:flex;gap:8px}
 #promo button{width:64px;height:64px;padding:4px}
@@ -70,6 +79,7 @@ body{margin:0}
 <h1>Chess table</h1>
 <div class="layout">
   <div class="stage">
+    <div id="fsBar"><span id="fsStatus"></span><span class="row"><button class="btn" id="fsFlip" type="button">Flip</button><button class="btn" id="fsExit" type="button">Exit</button></span></div>
     <div class="player"><span id="topName"></span><span class="taken" id="topTaken"></span></div>
     <div class="board" id="board" role="grid" aria-label="Chess board"></div>
     <div class="player"><span id="botName"></span><span class="taken" id="botTaken"></span></div>
@@ -116,6 +126,7 @@ body{margin:0}
       <button class="btn grow" id="undo">Undo</button>
       <button class="btn grow" id="flip">Flip board</button>
       <button class="btn grow" id="resign">Resign</button>
+      <button class="btn grow" id="fsOn">Full screen</button>
     </div>
     <ol id="moves"></ol>
   </div>
@@ -490,7 +501,7 @@ function render(){
       else text=seat()===s.turn?(chk>=0?"You're in check":"Your move"):"Friend's move";
     }
   }
-  $("status").textContent=text;
+  $("status").textContent=text; $("fsStatus").textContent=text;
   guide();
 
   $("moves").innerHTML=sans.reduce((h,m,i)=>i%2?h:h+`<li><span>${i/2+1}.</span><span>${m}</span><span>${sans[i+1]||""}</span></li>`,"");
@@ -761,6 +772,20 @@ $("resign").onclick=()=>{
   if(mode==="online") return send({resigned:who});
   resigned=who; sel=-1; render();
 };
+
+/* ---------- full screen ---------- */
+function setFs(on){
+  document.body.classList.toggle("fs",on);
+  try{
+    if(on&&document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(()=>{});
+    else if(!on&&document.fullscreenElement) document.exitFullscreen().catch(()=>{});
+  }catch(e){}
+}
+$("fsOn").onclick=()=>setFs(true);
+$("fsExit").onclick=()=>setFs(false);
+$("fsFlip").onclick=()=>$("flip").click();
+document.addEventListener("fullscreenchange",()=>{ if(!document.fullscreenElement&&document.body.classList.contains("fs")) setFs(false); });
+addEventListener("keydown",e=>{ if(e.key==="Escape"&&document.body.classList.contains("fs")) setFs(false); });
 
 /* ---------- keep the game across reloads (this browser only) ---------- */
 function snapshot(){
