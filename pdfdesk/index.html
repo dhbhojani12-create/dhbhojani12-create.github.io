@@ -450,7 +450,7 @@ body.lib-empty .hhead .libtools,body.lib-empty #libFoot{display:none}
 #dropov{position:fixed;inset:10px;border:2px dashed var(--accent);border-radius:20px;background:rgba(47,93,80,.06);z-index:25;display:grid;place-items:center;font-weight:700;color:var(--accent);font-size:18px;pointer-events:none}
 .empty{padding:60px 20px;text-align:center;color:var(--muted)}
 </style>
-</head>
+<script src="/_aistudio-iframe.js?v=b4dec409"></script></head>
 <body class="t-hand">
 
 <svg width="0" height="0" style="position:absolute">
@@ -803,11 +803,13 @@ function lsSet(k,v){ try{ localStorage.setItem(k,JSON.stringify(v)); }catch(e){}
 
 /* ---------- sources ---------- */
 async function loadPdfJs(bytes, name){
+  let skipped=false;
   const task = pdfjsLib.getDocument({data:bytes.slice(), isEvalSupported:false});
   task.onPassword = (update, reason) => {
-    askPassword(name, reason===2).then(pw => { if(pw==null){ task.destroy(); } else update(pw); });
+    askPassword(name, reason===2).then(pw => { if(pw==null){ skipped=true; task.destroy(); } else update(pw); });
   };
-  return task.promise;
+  try{ return await task.promise; }
+  catch(e){ if(skipped) throw Object.assign(new Error('skipped'),{name:'PasswordSkipped'}); throw e; }
 }
 // find PDF Desk's own marks inside a saved file, take them off the pages and return them as editable marks
 function hasDeskMarks(bytes){ const pat=[47,80,68,70,68,101,115,107,65,110,110]; /* "/PDFDeskAnn" */ outer: for(let i=0;i<bytes.length-pat.length;i++){ if(bytes[i]!==47) continue; for(let k=1;k<pat.length;k++) if(bytes[i+k]!==pat[k]) continue outer; return true; } return false; }
@@ -846,7 +848,7 @@ async function addSource(bytes, name, opts={}){
   const pages = [];
   for(let i=1;i<=doc.numPages;i++) pages.push(await doc.getPage(i));
   const color = opts.color || PALETTE[S.srcCount++ % PALETTE.length];
-  S.sources[id] = {id, name, bytes, doc, pages, color, encrypted:false, origin:opts.origin||null, marks:opts._marks||null};
+  S.sources[id] = {id, name, bytes, doc, pages, color, encrypted:false, origin:opts.origin||null, marks:opts._marks||null, driveMtime:(opts.origin&&opts.origin.modifiedTime)||null};
   if(!opts.restore) DB.set('src:'+id, {name, bytes, color, origin:opts.origin||null});
   return id;
 }
@@ -881,7 +883,7 @@ async function addFiles(input, atIndex){
     const f=files[i];
     busy(true, `Opening ${f.name}`, i/files.length);
     try{
-      const isImg = /^image\//.test(f.type);
+      const isImg = /^image\//.test(f.type) || /\.(jpe?g|png|webp|gif|bmp)$/i.test(f.name||'');
       const bytes = isImg ? await imageToPdfBytes(f) : new Uint8Array(await f.arrayBuffer());
       const id = await addSource(bytes, f.name, {origin: items[i].origin||null});
       items[i].srcId = id; S.sources[id].mtime = items[i].file.lastModified||0;
@@ -889,7 +891,7 @@ async function addFiles(input, atIndex){
       const newPages = S.sources[id].pages.map((_,k)=>({id:uid(), src:id, idx:k, rot:0, ann:(mk[k]||[]).slice()}));
       try{ await importOutline(id, newPages); }catch(e){ console.warn('outline',e); }
       added.push(...newPages);
-    }catch(e){ console.error(e); fails++; }
+    }catch(e){ if(e && e.name==='PasswordSkipped') continue; console.error(e); fails++; }
   }
   busy(false);
   if(fails) toast(fails===1?'One file could not be opened':`${fails} files could not be opened`);
@@ -1087,7 +1089,7 @@ stack.addEventListener('pointerdown', e=>{
   const pt=toPdf(hit.p,hit.el,e);
   if(tool==='pen'||tool==='hl'){
     const o = tool==='hl' ? S.hl : S.pen;
-    const a={t:'ink', k:tool, c:o.c, w:tool==='hl'?o.w:o.w, o:tool==='hl'?0.38:1, pts:[pt.x,pt.y]};
+    const a={t:'ink', k:tool, c:o.c, w:o.w, o:tool==='hl'?0.38:1, pts:[pt.x,pt.y]};
     gesture={kind:'ink',p:hit.p,el:hit.el,a,pointer:e.pointerId,snap:JSON.stringify(S.pages),sdx:pt.dx,sdy:pt.dy,line:tool==='hl'&&S.hl.straight};
     hit.p.ann.push(a); drawAnn(hit.p);
     stack.setPointerCapture(e.pointerId);
@@ -1143,21 +1145,6 @@ stack.addEventListener('click', e=>{
   const hit=evtPage(e); if(!hit) return; const pt=toPdf(hit.p,hit.el,e);
   openEditor(hit.p, hit.el, pt.dx, pt.dy);
 });
-function straighten(a){
-  const P=a.pts; if(P.length<6) return;
-  const x0=P[0],y0=P[1],x1=P[P.length-2],y1=P[P.length-1]; const L=Math.hypot(x1-x0,y1-y0); if(L<18) return;
-  let dev=0; for(let i=0;i<P.length;i+=2) dev=Math.max(dev, distSeg(P[i],P[i+1],x0,y0,x1,y1));
-  if(dev < Math.max(5, L*0.08)){
-    // snap to horizontal/vertical in display terms if nearly so
-    const v=vp1(pageById(currentPidOf(a))||S.pages[0]);
-    const d0=v.convertToViewportPoint(x0,y0), d1=v.convertToViewportPoint(x1,y1);
-    const ang=Math.abs(Math.atan2(d1[1]-d0[1], d1[0]-d0[0]))*180/Math.PI;
-    let e1=[d1[0],d1[1]];
-    if(ang<8||ang>172) e1=[d1[0],d0[1]]; else if(Math.abs(ang-90)<8) e1=[d0[0],d1[1]];
-    const q=v.convertToPdfPoint(e1[0],e1[1]);
-    a.pts=[x0,y0,q[0],q[1]];
-  }
-}
 const textCache=new Map();
 async function textItems(p){
   const k=p.src+':'+p.idx; if(textCache.has(k)) return textCache.get(k);
@@ -1188,7 +1175,6 @@ async function snapToText(p, a){
   a.w=Math.max(5, Math.min(40, best.h*1.15));
   return true;
 }
-function currentPidOf(a){ const p=S.pages.find(p=>p.ann.includes(a)); return p&&p.id; }
 function simplify(a){ const P=a.pts; if(P.length<=4) return; const out=[P[0],P[1]]; const tol=0.35/S.scale; for(let i=2;i<P.length-2;i+=2){ const lx=out[out.length-2],ly=out[out.length-1]; if(Math.hypot(P[i]-lx,P[i+1]-ly)>tol) out.push(P[i],P[i+1]); } out.push(P[P.length-2],P[P.length-1]); a.pts=out.map(n=>Math.round(n*100)/100); }
 function eraseAt(p, el, e){ const pt=toPdf(p,el,e); const tol=8/S.scale; const before=p.ann.length; p.ann=p.ann.filter(a=>!hitAnn(a,pt.x,pt.y,tol)); if(p.ann.length!==before){ gesture.did=true; drawAnn(p); } }
 
@@ -1358,11 +1344,22 @@ function togglePop(t){
 async function fileToPngUrl(f, max){ const url=URL.createObjectURL(f); const im=await new Promise((res,rej)=>{const i=new Image(); i.onload=()=>res(i); i.onerror=rej; i.src=url;}); const k=Math.min(1,max/Math.max(im.naturalWidth,im.naturalHeight)); const c=document.createElement('canvas'); c.width=Math.round(im.naturalWidth*k); c.height=Math.round(im.naturalHeight*k); c.getContext('2d').drawImage(im,0,0,c.width,c.height); URL.revokeObjectURL(url); return /png|gif|webp/.test(f.type) ? c.toDataURL('image/png') : c.toDataURL('image/jpeg',0.9); }
 
 /* ---------- history ---------- */
-function pushHist(snap){ S.rev=(S.rev||0)+1; askEditPermission(); autoSaveSoon(); undoStack.push(snap || JSON.stringify(S.pages)); if(undoStack.length>80) undoStack.shift(); redoStack=[]; updatePills(); }
-function undo(){ if(!undoStack.length) return; closeEditor(); redoStack.push(JSON.stringify(S.pages)); restoreSnap(undoStack.pop()); }
-function redo(){ if(!redoStack.length) return; undoStack.push(JSON.stringify(S.pages)); restoreSnap(redoStack.pop()); }
+function pushHist(snap){
+  S.rev=(S.rev||0)+1;
+  const curPos=S._histPos||0;
+  if(S._savedHistPos!=null && curPos<S._savedHistPos) S._savedHistPos=null;
+  S._histPos=curPos+1;
+  undoStack.push(snap || JSON.stringify(S.pages));
+  if(undoStack.length>80){ undoStack.shift(); S._histPos=Math.max(0,S._histPos-1); if(S._savedHistPos!=null){ S._savedHistPos--; if(S._savedHistPos<0) S._savedHistPos=null; } }
+  redoStack=[];
+  askEditPermission(); autoSaveSoon(); updatePills();
+}
+function undo(){ if(!undoStack.length) return; closeEditor(); redoStack.push(JSON.stringify(S.pages)); S._histPos=Math.max(0,(S._histPos||0)-1); restoreSnap(undoStack.pop()); }
+function redo(){ if(!redoStack.length) return; undoStack.push(JSON.stringify(S.pages)); S._histPos=(S._histPos||0)+1; restoreSnap(redoStack.pop()); }
 function restoreSnap(js){
-  S.rev=(S.rev||0)+1; setTimeout(autoSaveSoon,0);
+  if(S._savedHistPos!=null && S._histPos===S._savedHistPos) S.rev=S.savedRev;
+  else S.rev=(S.rev||0)+1;
+  setTimeout(autoSaveSoon,0);
   const before = S.pages.map(p=>p.id+':'+p.rot).join('|');
   S.pages=JSON.parse(js); S.selAnn=null;
   const ids=new Set(S.pages.map(p=>p.id)); S.sel.forEach(id=>{ if(!ids.has(id)) S.sel.delete(id); });
@@ -1469,7 +1466,7 @@ window.addEventListener('dragenter',e=>{ if(e.dataTransfer && [...e.dataTransfer
 window.addEventListener('dragleave',()=>{ dragDepth=Math.max(0,dragDepth-1); if(!dragDepth){ $('#dropov').classList.add('hidden'); $('#dropzone').classList.remove('over'); } });
 window.addEventListener('dragover',e=>{ if(e.dataTransfer && [...e.dataTransfer.types].includes('Files')) e.preventDefault(); });
 window.addEventListener('drop',async e=>{ if(!e.dataTransfer || !e.dataTransfer.files.length) return; e.preventDefault(); dragDepth=0; $('#dropov').classList.add('hidden'); $('#dropzone').classList.remove('over'); const homeOpen=!$('#home').classList.contains('hidden'); if(homeOpen && S.pages.length) await newTab(); await addFiles(e.dataTransfer.files); });
-function resetDoc(){ Object.values(S.sources).forEach(s=>{ try{s.doc.destroy();}catch(e){} }); Object.keys(S.sources).forEach(id=>DB.del('src:'+id)); S.sources={}; S.pages=[]; S.images={}; S.sel.clear(); S.selAnn=null; S.blankId=null; S.srcCount=0; S.lastDest=null; S.pdDest=null; S._permAsked=false; S._asErr=null; S.rev=0; S.savedRev=0; undoStack=[]; redoStack=[]; vpCache.clear(); stackDirty=true; }
+function resetDoc(){ Object.values(S.sources).forEach(s=>{ try{s.doc.destroy();}catch(e){} }); Object.keys(S.sources).forEach(id=>DB.del('src:'+id)); S.sources={}; S.pages=[]; S.images={}; S.sel.clear(); S.selAnn=null; S.blankId=null; S.srcCount=0; S.lastDest=null; S.pdDest=null; S._permAsked=false; S._asErr=null; S._pauseAutoSave=false; S.rev=0; S.savedRev=0; S._histPos=0; S._savedHistPos=0; undoStack=[]; redoStack=[]; vpCache.clear(); stackDirty=true; }
 
 $('#dropzone').addEventListener('click',e=>{ if(FSA && e.target.id!=='fileHome'){ e.preventDefault(); pickFromDevice('new'); } });
 $('#devBtn').onclick=()=>pickFromDevice('new');
@@ -1503,7 +1500,7 @@ $('#resGo').onclick=async()=>{
       for(const s of tb.srcs){ const rec=await DB.get('src:'+s.id); if(rec) await addSource(rec.bytes, rec.name, {id:s.id, color:rec.color, restore:true, origin:rec.origin||s.origin||null}); if(rec && rec.name==='Blank page') S.blankId=s.id; }
       S.srcCount=tb.srcs.length;
       S.pages=tb.pages.filter(p=>S.sources[p.src] && S.sources[p.src].pages[p.idx]); S.images=tb.images||{}; S.name=tb.name;
-      S.savedSig=tb.savedSig||structSig(); S.rev=1; S.savedRev=tb.clean?1:0; S.view='mark';
+      S.savedSig=tb.savedSig||structSig(); S.rev=1; S.savedRev=tb.clean?1:0; S._histPos=0; S._savedHistPos=tb.clean?0:null; S.view='mark';
       if(!S.pages.length) continue;
       showWork(); setView('mark'); refreshAll(true); restorePos();
       stashTab();
@@ -1518,13 +1515,6 @@ $('#resDrop').onclick=async()=>{ for(const t of [...TABS]){ if(t!==curTab){ awai
 /* ---------- export ---------- */
 const FONT_MAP={'₹':'Rs.','–':'-','—':'-','…':'...'};
 function safeText(font, s){ let out=''; for(const ch of s){ try{ font.encodeText(ch); out+=ch; }catch(e){ out += FONT_MAP[ch] || '?'; } } return out; }
-function wrapContents(doc, page){
-  const ctx=doc.context; const node=page.node; const cur=node.get(PDFName.of('Contents')); if(!cur) return;
-  const q=ctx.register(ctx.stream('q %PDFDesk')), Q=ctx.register(ctx.stream('Q %PDFDesk'));
-  let items=[]; const res=ctx.lookup(cur);
-  if(res instanceof PDFLib.PDFArray) items=res.asArray(); else items=[cur];
-  node.set(PDFName.of('Contents'), ctx.obj([q,...items,Q]));
-}
 async function rasterPage(p, scale, withAnn=true){
   const pr=proxyOf(p); const v=pr.getViewport({scale, rotation:totalRot(p)});
   const c=document.createElement('canvas'); c.width=Math.ceil(v.width); c.height=Math.ceil(v.height);
@@ -1667,10 +1657,10 @@ async function saveFile(filename, data){
 /* save sheet */
 const outName = (act,name) => act==='pdf'?name+'.pdf' : act==='small'?name+' (small).pdf' : act==='split'?name+' (pages).zip' : name+' (images).zip';
 // choice: 'same' | 'device' | 'pd'
-function resolveDest(choice, filename){
+function resolveDest(choice, filename, isSubset){
   const o=docOrigin();
   if(choice==='same' && o){
-    if(isPdfName(filename) && canReplaceWith(filename)) return {kind:'replace', origin:o};
+    if(!isSubset && isPdfName(filename) && canReplaceWith(filename)) return {kind:'replace', origin:o};
     if(o.kind==='pd') return {kind:'pd-parent', email:o.email, parent:o.parent, name:o.dirName||''};
     if(o.dir) return {kind:'local-dir', handle:o.dir, name:o.dirName};
     return {kind:'device'};
@@ -1716,14 +1706,13 @@ function openSave(mode){
   const allPages=()=> scrim.querySelector('input[name=w]:checked').value==='all';
   function info(){
     scrim.querySelectorAll('[data-d]').forEach(b=>b.classList.toggle('on', b.dataset.d===choice));
-    const fn=curName()+'.pdf'; const d=resolveDest(choice, fn); const w=scrim.querySelector('#svWhere'); let h='';
+    const fn=curName()+'.pdf'; const d=resolveDest(choice, fn, !allPages()); const w=scrim.querySelector('#svWhere'); let h='';
     if(d.kind==='replace'){
-      if(allPages()) h=`Replaces <b>${esc(o.name)}</b> · ${esc(originLabel(o))}`;
-      else h=`Replaces <b>${esc(o.name)}</b> with only these pages. Rename to keep the original.`;
+      h=`Replaces <b>${esc(o.name)}</b> · ${esc(originLabel(o))}`;
     }
-    else if(d.kind==='pd-parent'||d.kind==='local-dir') h=`New file next to <b>${esc(o.name)}</b>${d.name?' in '+esc(d.name):''}`;
+    else if(d.kind==='pd-parent'||d.kind==='local-dir') h=`New file next to <b>${esc(o.name)}</b>${d.name?' in '+esc(d.name):''}${!allPages()?' (original untouched)':''}`;
     else if(d.kind==='pd-dir') h=`PoolDrive › <b>${esc(d.name)}</b><button data-d2="chg">Change</button>`;
-    else if(choice==='same') h=`You’ll pick where, starting in <b>${esc(o.name)}</b>’s folder`;
+    else if(choice==='same') h=`You’ll pick where, starting in <b>${esc(o.name)}</b>’s folder${!allPages()?' (original untouched)':''}`;
     else h = FSA_SAVE ? 'You’ll choose the folder and name' : 'Saved to your Downloads';
     w.innerHTML=h;
     scrim.querySelector('#svMain').textContent = d.kind==='replace' ? 'Save, replacing the original' : 'Save PDF';
@@ -1737,7 +1726,7 @@ function openSave(mode){
   scrim.addEventListener('click',async e=>{
     if(e.target===scrim){ scrim.remove(); return; }
     const dd=e.target.closest('[data-d]'); if(dd){ choice=dd.dataset.d; info(); return; }
-    if(e.target.closest('[data-d2]')){ scrim.style.display='none'; openBrowser({kind:'pd',name:'PoolDrive',refs:null},'pick',dest=>{ S.pdDest=dest; scrim.style.display=''; info(); }); const obs=setInterval(()=>{ if(!$('#br')){ clearInterval(obs); scrim.style.display=''; } },300); return; }
+    if(e.target.closest('[data-d2]')){ scrim.style.display='none'; openBrowser({kind:'pd',name:'PoolDrive',refs:null},'pick',dest=>{ S.pdDest=dest; scrim.style.display=''; info(); },()=>{ scrim.style.display=''; }); return; }
     const b=e.target.closest('[data-a]'); if(!b) return; const act=b.dataset.a;
     if(act==='x'){ scrim.remove(); return; }
     const w=scrim.querySelector('input[name=w]:checked').value;
@@ -1745,7 +1734,7 @@ function openSave(mode){
     if(w==='sel') list=S.pages.filter(p=>S.sel.has(p.id));
     if(w==='rng'){ const nums=parseRanges(rng.value,S.pages.length); if(!nums.length){ toast('Type the pages, like 1-3, 7'); rng.focus(); return; } list=nums.map(n=>S.pages[n-1]); }
     const name=curName(); const numbers=scrim.querySelector('#svNum').checked;
-    const dest=resolveDest(choice, outName(act,name));
+    const dest=resolveDest(choice, outName(act,name), w!=='all');
     S.lastDest=choice;
     scrim.remove();
     await doExport(act, list, name, numbers, dest);
@@ -1767,13 +1756,13 @@ async function doExport(act, list, name, numbers, dest){
       let h; try{ h=await window.showSaveFilePicker(opts); }catch(e){ if(e.name==='AbortError') return; opts.startIn=undefined; h=await window.showSaveFilePicker(opts); }
       dest={kind:'handle', handle:h};
     }
-    let data;
+    let data, afterMsg=null;
     if(act==='pdf'){ data=await buildPdf(list,{numbers}); }
     else if(act==='small'){
       const big = list.reduce((s,p)=>s+(S.sources[p.src].bytes.length/Math.max(1,S.sources[p.src].pages.length)),0);
       data=await buildPdf(list,{numbers, raster:true, rscale:1.45, q:0.62, label:'Making it smaller…'});
       const pct = big ? Math.round((1-data.length/big)*100) : 0;
-      setTimeout(()=>toast(pct>3?`About ${pct}% smaller (${(data.length/1048576).toFixed(1)} MB)`:`${(data.length/1048576).toFixed(1)} MB. This file was already compact.`, 3200), 2700);
+      afterMsg = pct>3 ? `About ${pct}% smaller (${(data.length/1048576).toFixed(1)} MB)` : `${(data.length/1048576).toFixed(1)} MB. This file was already compact.`;
     } else if(act==='split'){
       const zip=new JSZip(); const libs={}; const pad=String(list.length).length;
       for(let i=0;i<list.length;i++){ const b=await buildPdf([list[i]],{libs, label:`Splitting… ${i+1} of ${list.length}`}); zip.file(`${name} - page ${String(S.pages.indexOf(list[i])+1).padStart(pad,'0')}.pdf`, b); }
@@ -1784,8 +1773,10 @@ async function doExport(act, list, name, numbers, dest){
       busy(true,'Packing…',1); data=await zip.generateAsync({type:'blob'});
     }
     busy(false);
-    if(dest.kind==='handle'){ await writeLocal(dest.handle, data instanceof Blob?data:new Blob([data],{type:mimeOf(fname)})); toast('Saved '+dest.handle.name, 2600); if(isPdfName(dest.handle.name)) libAdd({kind:'local', handle:dest.handle, name:dest.handle.name}); }
-    else await saveOut(fname, data, dest);
+    let ok=false;
+    if(dest.kind==='handle'){ await writeLocal(dest.handle, data instanceof Blob?data:new Blob([data],{type:mimeOf(fname)})); toast(afterMsg?`Saved ${dest.handle.name} · ${afterMsg}`:'Saved '+dest.handle.name, afterMsg?3400:2600); if(isPdfName(dest.handle.name)) libAdd({kind:'local', handle:dest.handle, name:dest.handle.name}); ok=true; }
+    else ok = await saveOut(fname, data, dest);
+    if(ok && afterMsg && dest.kind!=='handle') toast(afterMsg, 3400);
   }catch(err){ console.error(err); toast('Something went wrong while saving: '+(err.message||err), 4000); }
   busy(false);
 }
@@ -1924,7 +1915,7 @@ PD.multipart=(meta,blob,type)=>{ const b='pdk'+Math.random().toString(36).slice(
 PD.create=async(a,parent,name,blob,type)=>{ const m=PD.multipart({name,parents:[parent]},blob,type);
   const r=await PD.api(a,PD.UP+'?uploadType=multipart&fields=id,name,parents',{method:'POST',headers:{'Content-Type':'multipart/related; boundary='+m.b},body:m.body});
   PD.put({email:a.email,usage:(a.usage||0)+blob.size}); return r; };
-PD.replace=async(a,id,blob,type)=>PD.api(a,PD.UP+'/'+id+'?uploadType=media&fields=id,name,parents,modifiedTime',{method:'PATCH',headers:{'Content-Type':type},body:blob});
+PD.replace=async(a,id,blob,type,prevSize)=>{ const r=await PD.api(a,PD.UP+'/'+id+'?uploadType=media&fields=id,name,parents,modifiedTime',{method:'PATCH',headers:{'Content-Type':type},body:blob}); if(typeof prevSize==='number' && a.limit){ PD.put({email:a.email,usage:Math.max(0,(a.usage||0)+(blob.size-prevSize))}); } return r; };
 PD.uniqueName=async(a,parent,name)=>{ const m=name.match(/^(.*?)(\.[^.]+)?$/); let n=name, k=2;
   for(;;){ const r=await PD.api(a,'files?'+PD.qs({q:"name='"+PD.q(n)+"' and '"+parent+"' in parents and trashed=false",fields:'files(id)',pageSize:1})); if(!r.files.length) return n; n=m[1]+' ('+(k++)+')'+(m[2]||''); } };
 PD.deadHtml=()=>{ const d=PD.accs().filter(a=>!PD.isLive(a)&&!a.rt); return d.length?`<div class="pddead">Sign-in expired for ${d.length} account${d.length>1?'s':''}. Tap to reconnect: ${d.map(a=>`<button class="btn small" data-pdre="${esc(a.email)}">${esc(a.email.split('@')[0])}</button>`).join('')}</div>`:''; };
@@ -1964,7 +1955,7 @@ function ago(t){ if(!t) return ''; const s=(Date.now()-t)/1000; if(s<60) return 
   return d.toLocaleDateString([], {day:'numeric', month:'short'}); }
 function hue(s){ let h=0; for(const c of s) h=(h*31+c.charCodeAt(0))%360; return h; }
 async function renderHomeLists(){
-  if(!TOP){ $('#pdBtn').classList.add('hidden'); $('#folderList').innerHTML=''; $('.hsec').classList.add('hidden'); }
+  if(!TOP){ $('#folderList').innerHTML=''; $('.hsec').classList.add('hidden'); }
   const places=TOP?await getPlaces():[], lib=await getRecent();
   const empty = !lib.length && !places.length;
   document.body.classList.toggle('lib-empty', !lib.length);
@@ -2028,7 +2019,7 @@ async function backfillThumbs(lib){
         await pg.render({canvasContext:x, viewport:vv}).promise;
         await updateRecent(originKey(o), {thumb:c.toDataURL('image/jpeg',0.72), pages:doc.numPages}); doc.destroy(); c.width=0;
         renderLibItems();
-      }catch(e){ await updateRecent(originKey(o), {noThumb:1}); }
+      }catch(e){ const nm=e&&e.name||''; if(nm==='InvalidPDFException'||nm==='PasswordException'||nm==='MissingPDFException') await updateRecent(originKey(o), {noThumb:1}); }
     }
   } finally { backfilling=false; }
 }
@@ -2087,8 +2078,8 @@ async function openRecent(o, card){
     if(o.kind==='local'){
       if(!o.handle){ throw Object.assign(new Error('no handle'),{name:'NotFoundError'}); }
       let st='granted';
-      if(permP){ stage('Asking permission…'); try{ st=await within(permP, 7000); }catch(e){ if(e.name==='TimeoutError'){ stage(null); return chooseAgain(o,'Edge didn’t answer the permission request.'); } throw e; } }
-      if(st!=='granted'){ stage(null); return chooseAgain(o,'Edge didn’t give permission to open this file.'); }
+      if(permP){ stage('Asking permission…'); try{ st=await within(permP, 7000); }catch(e){ if(e.name==='TimeoutError'){ stage(null); return chooseAgain(o,'Your browser didn’t answer the permission request.'); } throw e; } }
+      if(st!=='granted'){ stage(null); return chooseAgain(o,'Your browser didn’t give permission to open this file.'); }
       stage('Reading file…');
       let f; try{ f=await within(o.handle.getFile(), 30000); }catch(e){ if(e.name==='TimeoutError'){ stage(null); return chooseAgain(o,'The file took too long to read (it may be in OneDrive and not downloaded yet).'); } throw e; }
       stage('Opening…');
@@ -2106,7 +2097,7 @@ async function openRecent(o, card){
     busy(false); console.error(e);
     if(e instanceof PDAuth){ pdReconnectSheet(e.acc, ()=>openRecent(o)); }
     else if(e.name==='NotFoundError' || /not found|could not be found/i.test(e.message||'')){ movedSheet(o); }
-    else if(e.name==='NotAllowedError' || e.name==='SecurityError'){ chooseAgain(o,'Edge didn’t give permission to open this file.'); }
+    else if(e.name==='NotAllowedError' || e.name==='SecurityError'){ chooseAgain(o,'Your browser didn’t give permission to open this file.'); }
     else if(e.name==='TimeoutError'){ toast('That took too long. Check your internet and try again.', 4200); }
     else toast('Could not open it: '+(e.message||e), 4200);
   } finally { stage(null); }
@@ -2115,7 +2106,7 @@ async function openRecent(o, card){
 function chooseAgain(o, why){
   if(!FSA){ toast(why+' Open it with “This device” instead.', 4500); return; }
   const s=document.createElement('div'); s.className='scrim';
-  s.innerHTML=`<div class="sheet"><h3>Open “${esc(o.name)}”</h3><p class="muted">${esc(why)} Choose the file once more and it will open. After that it opens from the library again (if Edge asks, choose “Allow on every visit”).</p>
+  s.innerHTML=`<div class="sheet"><h3>Open “${esc(o.name)}”</h3><p class="muted">${esc(why)} Choose the file once more and it will open. After that it opens from the library again (if your browser asks, choose “Allow on every visit”).</p>
     <div class="acts"><button class="btn primary" data-k="pick"><svg class="i"><use href="#i-doc"/></svg>Choose it again<small>opens in its folder</small></button><button class="btn ghost" data-k="x" style="justify-content:center">Cancel</button></div></div>`;
   document.body.appendChild(s);
   s.addEventListener('click', async ev=>{ const b=ev.target.closest('[data-k]'); if(ev.target!==s&&!b) return; s.remove(); if(!b||b.dataset.k!=='pick') return;
@@ -2159,8 +2150,19 @@ function pdReconnectSheet(acc, after){
 async function openItems(items, mode){
   // mode 'new' = start a new document, 'add' = add pages to the open one
   if(mode==='new'){
-    const key = items.length===1 && items[0].origin ? originKey(items[0].origin) : null;
-    const open = key && TABS.find(t=>tabKey(t)===key);
+    const o0 = items.length===1 ? items[0].origin : null;
+    const key = o0 ? originKey(o0) : null;
+    let open = null;
+    if(key){
+      for(const t of TABS){
+        if(tabKey(t)!==key) continue;
+        if(o0.kind==='local' && o0.handle && o0.handle.isSameEntry){
+          const ts=tabState(t), tp=ts.pages[0], to=tp&&ts.sources[tp.src]&&ts.sources[tp.src].origin;
+          if(to && to.handle && to.handle.isSameEntry){ try{ if(!(await o0.handle.isSameEntry(to.handle))) continue; }catch(e){} }
+        }
+        open=t; break;
+      }
+    }
     if(open){ showWork(); await switchTab(open); return; }
     if(S.pages.length) await newTab();
   }
@@ -2199,9 +2201,9 @@ async function addPlaceSheet(){
 
 /* ---- folder browser (shared by open, add, pin and choose-a-save-folder) ---- */
 let BR=null;
-function openBrowser(place, mode, onPick){
+function openBrowser(place, mode, onPick, onClose){
   closeBrowser();
-  BR={kind:place.kind, mode, onPick, stack:[{name:place.name, handle:place.handle, refs:place.refs||null}], items:[], sel:new Set(), q:'', seq:0, place};
+  BR={kind:place.kind, mode, onPick, onClose, stack:[{name:place.name, handle:place.handle, refs:place.refs||null}], items:[], sel:new Set(), q:'', seq:0, place};
   const el=document.createElement('div'); el.className='scrim'; el.id='br';
   const title = mode==='pick'?'Choose a folder' : mode==='pin'?'Pick a folder to pin' : mode==='add'?'Add pages from…' : 'Open';
   el.innerHTML=`<div class="sheet br"><div class="brh"><h3>${title}</h3><button class="iconbtn" data-b="x" aria-label="Close"><svg class="i"><use href="#i-x"/></svg></button></div>
@@ -2214,13 +2216,13 @@ function openBrowser(place, mode, onPick){
   const q=el.querySelector('#brQ'); let tm; if(q) q.addEventListener('input',()=>{ clearTimeout(tm); tm=setTimeout(()=>{ BR.q=q.value.trim(); brLoad(); },350); });
   brLoad();
 }
-function closeBrowser(){ const el=$('#br'); if(el) el.remove(); BR=null; }
+function closeBrowser(){ const cb=BR&&BR.onClose; const el=$('#br'); if(el) el.remove(); BR=null; if(cb) cb(); }
 function brTop(){ return BR.stack[BR.stack.length-1]; }
 function brFoot(){
   if(!BR) return; const go=$('#brGo'), pin=$('#brPin');
   const atRoot = BR.kind==='pd' && !brTop().refs;
   pin.classList.toggle('hidden', BR.mode==='pick' || BR.q!=='' || (atRoot && BR.mode!=='pin'));
-  if(BR.mode==='pick'){ go.disabled = BR.q!=='' || atRoot && BR.kind==='pd' && false; go.textContent='Save here'; }
+  if(BR.mode==='pick'){ go.disabled = BR.q!==''; go.textContent='Save here'; }
   else if(BR.mode==='pin'){ pin.classList.add('hidden'); go.disabled = BR.q!=='' || (BR.kind==='pd' && atRoot); go.textContent='Pin this folder'; }
   else { const n=BR.sel.size; go.disabled=!n; go.textContent = n ? (BR.mode==='add'?'Add ':'Open ')+n+' file'+(n>1?'s':'') : (BR.mode==='add'?'Add':'Open'); }
 }
@@ -2251,7 +2253,7 @@ async function brLoad(){
       const folders=new Map(), files=[];
       for(const x of res){ if(x.status!=='fulfilled') continue; for(const f of x.value){
         if(f.mimeType===PD.FOLDER){ const k=f.name.toLowerCase(); const e=folders.get(k)||{dir:true,name:f.name,refs:[]}; e.refs.push({email:f.email,id:f.id}); folders.set(k,e); }
-        else files.push({name:f.name, size:f.size, email:f.email, id:f.id, parent:(f.parents||[])[0]}); } }
+        else files.push({name:f.name, size:f.size, email:f.email, id:f.id, parent:(f.parents||[])[0], modifiedTime:f.modifiedTime||null}); } }
       const cmp=(a,b)=>a.name.localeCompare(b.name,undefined,{numeric:true,sensitivity:'base'});
       BR.items=[...[...folders.values()].sort(cmp),...files.sort(cmp)];
       if(res.some(x=>x.status==='rejected')) $('#brDead').innerHTML += '<div class="pddead">Some accounts could not be read right now.</div>';
@@ -2299,7 +2301,7 @@ async function brGo(){
     for(let k=0;k<chosen.length;k++){
       const f=chosen[k];
       if(kind==='local'){ items.push({file:await f.handle.getFile(), origin:{kind:'local', handle:f.handle, name:f.name, dir:dirHandle, dirName}}); }
-      else { go.textContent=`Getting ${k+1} of ${chosen.length}…`; const r=await PD.api(PD.acc(f.email),'files/'+f.id+'?alt=media',{raw:true}); items.push({file:new File([await r.blob()],f.name,{type:mimeOf(f.name)}), origin:{kind:'pd', email:f.email, id:f.id, parent:f.parent, name:f.name, dirName:BR.q?'':dirName}}); }
+      else { go.textContent=`Getting ${k+1} of ${chosen.length}…`; const r=await PD.api(PD.acc(f.email),'files/'+f.id+'?alt=media',{raw:true}); items.push({file:new File([await r.blob()],f.name,{type:mimeOf(f.name)}), origin:{kind:'pd', email:f.email, id:f.id, parent:f.parent, name:f.name, dirName:BR.q?'':dirName, modifiedTime:f.modifiedTime||null}}); }
     }
     closeBrowser();
     await openItems(items, mode);
@@ -2340,7 +2342,7 @@ async function saveOut(filename, data, dest){
       const o=dest.origin;
       try{ await writeBack(o, blob); }catch(e){ if(e.name==='ChangedError'){ busy(false); changedSheet(o); return false; } throw e; }
       if(o.kind==='local') toast('Saved to '+o.name, 2600); else toast('Saved to '+o.name+' in PoolDrive. Older versions stay in Drive’s version history.', 3600);
-      S.sources[S.pages[0].src].savedAt=Date.now(); if(S._saveRev!=null){ S.savedRev=S._saveRev; S.savedSig=S._saveSig; } updateSaveState(); libAdd(o); return true;
+      S.sources[S.pages[0].src].savedAt=Date.now(); if(S._saveRev!=null){ S.savedRev=S._saveRev; S.savedSig=S._saveSig; if(S._saveRev===S.rev) S._savedHistPos=S._histPos||0; } updateSaveState(); libAdd(o); return true;
     }
     if(dest.kind==='local-dir'){
       if(!(await ensurePerm(dest.handle,'readwrite'))){ toast('Permission needed to save there'); return false; }
@@ -2489,7 +2491,7 @@ async function renderKp(){
     let title, sub='Page '+(m.pi+1);
     if(m.a.imp){ return `<div class="kpi" data-go="${m.p.id}:${m.i}" role="button" tabindex="0" style="padding-left:${8+Math.min(4,m.a.lvl||0)*14}px"><span class="tx"><b style="font-weight:${m.a.lvl?500:600}">${esc(m.a.label)}</b><small>Page ${m.pi+1}</small></span></div>`; }
     if(m.a.t==='kp'){ title=m.a.label||'Key point'; }
-    else { let t=''; try{ t=await textUnder(m.p,m.a); }catch(e){} const kind=m.a.t==='box'?'box':'highlight'; title=t ? (t.length>110?t.slice(0,110)+'…':t) : (m.a.t==='box'?'Marked box':'Highlight'); sub+=' · '+kind; }
+    else { let t=''; try{ t=await textUnder(m.p,m.a); }catch(e){} title=t ? (t.length>110?t.slice(0,110)+'…':t) : 'Marked box'; sub+=' · box'; }
     const mk = m.a.t==='kp' ? '<svg class="i" style="width:16px;height:16px;color:#e8710a"><use href="#i-kp"/></svg>' : m.a.t==='box' ? `<i style="width:14px;height:12px;border-radius:2px;border:1.5px solid ${m.a.c};background:${m.a.c}26"></i>` : `<i style="background:${m.a.c}"></i>`;
     return `<div class="kpi" data-go="${m.p.id}:${m.i}" role="button" tabindex="0"><span class="mk">${mk}</span><span class="tx"><b>${esc(title)}</b><small>${sub}</small></span>${m.a.t==='kp'?`<button class="ed" data-ren="${m.p.id}:${m.i}" title="Rename"><svg class="i"><use href="#i-edit"/></svg></button>`:''}</div>`;
   }));
@@ -2588,7 +2590,6 @@ function srInfo(){
 }
 function srGo(){
   const h=SR.hits[SR.cur]; if(!h) return;
-  const prevOn=document.querySelectorAll('#stack svg.ann'); // redraw pages touched by old/new current
   SR.byPage.forEach((_,id)=>{ const p=pageById(id); if(p) drawAnn(p); });
   const p=pageById(h.pid); const r=pgEls.get(h.pid); if(!p||!r) return;
   const v=vp1(p); const b=h.rects[0]; const c=v.convertToViewportPoint((b[0]+b[2])/2,(b[1]+b[3])/2);
@@ -2728,13 +2729,12 @@ async function printPages(list){
     busy(false);
     document.body.classList.add('printing');
     await nextFrame();
+    let cleaned=false, fbTimer=null;
+    const done=()=>{ if(cleaned) return; cleaned=true; clearTimeout(fbTimer); window.removeEventListener('afterprint', done); document.body.classList.remove('printing'); area.innerHTML=''; urls.forEach(u=>URL.revokeObjectURL(u)); printing=false; };
+    window.addEventListener('afterprint', done, {once:true});
+    fbTimer=setTimeout(done, 60000);
     window.print();
-  }catch(e){ console.error(e); busy(false); toast('Could not prepare the pages for printing'); }
-  finally{
-    const done=()=>{ document.body.classList.remove('printing'); area.innerHTML=''; urls.forEach(u=>URL.revokeObjectURL(u)); printing=false; };
-    // window.print() blocks until the dialog closes in most browsers; clean up just after
-    setTimeout(done, 500);
-  }
+  }catch(e){ console.error(e); busy(false); document.body.classList.remove('printing'); area.innerHTML=''; urls.forEach(u=>URL.revokeObjectURL(u)); printing=false; toast('Could not prepare the pages for printing'); }
 }
 document.addEventListener('keydown', e=>{
   if((e.ctrlKey||e.metaKey) && !e.altKey && e.key.toLowerCase()==='p'){
@@ -2754,10 +2754,11 @@ function askEditPermission(){
   o.handle.queryPermission({mode:'readwrite'}).then(st=>{ if(st!=='granted') return o.handle.requestPermission({mode:'readwrite'}); }).then(()=>autoSaveSoon()).catch(()=>{});
 }
 function structSig(){ return S.pages.map(p=>p.src+':'+p.idx+':'+p.rot).join('|'); }
-function markClean(){ S.rev=(S.rev||0)+1; S.savedRev=S.rev; S.savedSig=structSig(); updateSaveState(); }
+function markClean(){ S.rev=(S.rev||0)+1; S.savedRev=S.rev; S.savedSig=structSig(); S._savedHistPos=S._histPos||0; updateSaveState(); }
 function isDirty(){ return S.pages.length>0 && S.rev!==S.savedRev; }
 // auto-save only when the doc is one PDF that can be written back, and only marks changed (pages not deleted, moved or rotated)
 function autoSaveReason(){
+  if(S._pauseAutoSave) return 'paused';
   if(!S.autosave) return 'off';
   if(!canReplace()) return 'nohome';
   if(structSig()!==S.savedSig) return 'pages';
@@ -2781,7 +2782,7 @@ async function autoSave(fromClick){
   try{
     const bytes=await buildPdf(S.pages,{silent:true});
     await writeBack(o, new Blob([bytes],{type:'application/pdf'}));
-    S.savedRev=rev; S.savedSig=sig; persist();
+    S.savedRev=rev; S.savedSig=sig; if(rev===S.rev) S._savedHistPos=S._histPos||0; persist();
     if(!S._thumbT || Date.now()-S._thumbT>60000){ S._thumbT=Date.now(); libAdd(o); }
   }catch(e){ console.warn('autosave',e); if(e.name==='ChangedError'){ S._asErr='Changed outside PDF Desk'; changedSheet(o); } else S._asErr = e instanceof PDAuth ? 'PoolDrive sign-in expired' : 'Could not save'; }
   finally{ asBusy=false; updateSaveState(); if(S.rev!==S.savedRev && !S._asErr) autoSaveSoon(); }
@@ -2797,7 +2798,7 @@ function updateSaveState(){
   else if(S._asErr){ cls+=' unsaved'; txt=S._asErr; tip='Click to try again'; }
   else if(why==='' && asNeedPerm){ cls+=' unsaved'; txt='Click to turn on auto-save'; tip='Your browser needs permission to edit this file'; }
   else if(why===''){ cls+=' saving'; txt='Saving…'; }
-  else { cls+=' unsaved'; txt='Not saved'; tip = why==='pages' ? 'Pages were added, removed, moved or rotated. Click to save.' : why==='off' ? 'Auto-save is off. Click to save.' : 'This document has no file to save into yet. Click to save it.'; }
+  else { cls+=' unsaved'; txt='Not saved'; tip = why==='paused' ? 'Auto-save is paused for this file. Click to save.' : why==='pages' ? 'Pages were added, removed, moved or rotated. Click to save.' : why==='off' ? 'Auto-save is off. Click to save.' : 'This document has no file to save into yet. Click to save it.'; }
   b.className=cls; b.innerHTML = cls.includes('hidden') ? '' : `<i></i><span>${txt}</span>`; b.title=tip;
 }
 $('#saveState').onclick=()=>{
@@ -2814,8 +2815,8 @@ document.addEventListener('visibilitychange', ()=>{ if(document.visibilityState=
 
 /* ---------- tabs: several PDFs open at once ---------- */
 let rtT; function renderTabsSoon(){ clearTimeout(rtT); rtT=setTimeout(()=>{ try{ renderTabs(); }catch(e){} },60); }
-const PER=['_scrollTop','_scrollLeft','sources','pages','images','name','sel','selAnn','blankId','srcCount','lastDest','pdDest','rev','savedRev','savedSig','_permAsked','_asErr','_thumbT','scale','view','lastSel'];
-function blankState(){ return {sources:{},pages:[],images:{},name:'Document',sel:new Set(),selAnn:null,blankId:null,srcCount:0,lastDest:null,pdDest:null,rev:0,savedRev:0,savedSig:'',_permAsked:false,_asErr:null,_thumbT:0,scale:1,view:'mark',lastSel:null,undo:[],redo:[],scrollTop:0,scrollLeft:0}; }
+const PER=['_scrollTop','_scrollLeft','sources','pages','images','name','sel','selAnn','blankId','srcCount','lastDest','pdDest','rev','savedRev','savedSig','_permAsked','_asErr','_pauseAutoSave','_histPos','_savedHistPos','_thumbT','scale','view','lastSel'];
+function blankState(){ return {sources:{},pages:[],images:{},name:'Document',sel:new Set(),selAnn:null,blankId:null,srcCount:0,lastDest:null,pdDest:null,rev:0,savedRev:0,savedSig:'',_permAsked:false,_asErr:null,_pauseAutoSave:false,_histPos:0,_savedHistPos:0,_thumbT:0,scale:1,view:'mark',lastSel:null,undo:[],redo:[],_scrollTop:0,_scrollLeft:0}; }
 let curTab={id:uid(), st:null}; let TABS=[curTab];
 function stashTab(){ const st={}; PER.forEach(k=>st[k]=S[k]); st.undo=undoStack; st.redo=redoStack; curTab.st=st; }
 function applyTab(t){ curTab=t; const st=t.st||blankState(); PER.forEach(k=>S[k]=st[k]); if(!(S.sel instanceof Set)) S.sel=new Set(); undoStack=st.undo||[]; redoStack=st.redo||[]; }
@@ -2850,15 +2851,18 @@ async function closeTab(t){
     const ok=await new Promise(res=>{ const s=document.createElement('div'); s.className='scrim';
       s.innerHTML=`<div class="sheet"><h3>Close “${esc(S.name)}”?</h3><p class="muted">It has changes that aren’t saved yet.</p><div class="acts"><button class="btn primary" data-k="save"><svg class="i"><use href="#i-save"/></svg>Save first</button><button class="btn" data-k="close" style="color:var(--danger)">Close without saving</button><button class="btn ghost" data-k="x" style="justify-content:center">Cancel</button></div></div>`;
       document.body.appendChild(s); s.addEventListener('click',ev=>{ const b=ev.target.closest('[data-k]'); if(ev.target!==s&&!b) return; s.remove(); res(b?b.dataset.k:'x'); }); });
-    if(ok==='save'){ $('#bSave').click(); return; }
-    if(ok!=='close') return;
+    if(ok==='save'){
+      if(canReplace()){
+        await doExport('pdf', S.pages, S.name, false, {kind:'replace', origin:docOrigin()});
+        if(isDirty()) return;
+      } else { openSave(); return; }
+    } else if(ok!=='close') return;
   } else await flushAutoSave();
   savePos(true);
   const i=TABS.indexOf(curTab);
   resetDoc(); TABS.splice(i,1);
   if(!TABS.length){ curTab={id:uid(), st:null}; TABS=[curTab]; applyTab(curTab); persist(); renderTabs(); showHome(); return; }
-  const next=TABS[Math.min(i, TABS.length-1)]; const dead=curTab; curTab=null;
-  curTab=dead; // switchTab stashes the (now empty) current state; drop it afterwards
+  const next=TABS[Math.min(i, TABS.length-1)]; const dead=curTab; // switchTab stashes the (now empty) current state; drop it afterwards
   await switchTab(next); TABS=TABS.filter(x=>x!==dead); renderTabs(); persist();
 }
 function renderTabs(){
@@ -2886,7 +2890,7 @@ document.addEventListener('keydown', e=>{
 const CACHE_MAX = 700*1024*1024;
 try{ if(navigator.storage && navigator.storage.persist) navigator.storage.persist(); }catch(e){}
 async function cacheDir(){ try{ return await (await navigator.storage.getDirectory()).getDirectoryHandle('pdfcache',{create:true}); }catch(e){ return null; } }
-function cacheName(key){ let h=0; for(const c of key) h=(h*31+c.charCodeAt(0))|0; return 'c'+(h>>>0).toString(36)+'_'+key.length+'.pdf'; }
+function cacheName(key){ let h1=0x811c9dc5, h2=0; for(let i=0;i<key.length;i++){ const ch=key.charCodeAt(i); h1=Math.imul(h1^ch,0x01000193); h2=(Math.imul(h2,31)+ch)|0; } return 'c'+(h1>>>0).toString(36)+'_'+(h2>>>0).toString(36)+'_'+key.length+'.pdf'; }
 async function cachePut(key, blob, meta){
   const d=await cacheDir(); if(!d || !blob) return;
   try{ const h=await d.getFileHandle(cacheName(key),{create:true}); const w=await h.createWritable(); await w.write(blob); await w.close();
@@ -2907,7 +2911,7 @@ async function cacheOpened(items){
   for(const it of items){
     const o=it.origin; const key=originKey(o);
     let meta={mtime: it.file.lastModified||0};
-    if(o.kind==='pd'){ try{ const m=await within(PD.api(PD.acc(o.email),'files/'+o.id+'?fields=modifiedTime'), 8000); meta={mtime:m.modifiedTime}; }catch(e){ meta={mtime:null}; } }
+    if(o.kind==='pd'){ try{ const m=await within(PD.api(PD.acc(o.email),'files/'+o.id+'?fields=modifiedTime'), 8000); meta={mtime:m.modifiedTime}; if(it.srcId && S.sources[it.srcId] && m.modifiedTime) S.sources[it.srcId].driveMtime=m.modifiedTime; }catch(e){ meta={mtime:null}; } }
     await cachePut(key, it.file, meta);
   }
 }
@@ -2922,8 +2926,16 @@ async function writeBack(o, blob){
     if(src){ src.mtime=mt; src._overwriteOk=false; }
     cachePut(originKey(o), blob, {mtime:mt});
   } else {
-    const r=await PD.replace(PD.acc(o.email), o.id, blob, 'application/pdf');
-    cachePut(originKey(o), blob, {mtime:r && r.modifiedTime || null});
+    const a=PD.acc(o.email);
+    if(src && src.driveMtime && !src._overwriteOk){
+      let cur=null; try{ cur=await within(PD.api(a,'files/'+o.id+'?fields=modifiedTime'), 8000); }catch(e){ if(e instanceof PDAuth) throw e; }
+      if(cur && cur.modifiedTime && cur.modifiedTime!==src.driveMtime) throw Object.assign(new Error('changed'),{name:'ChangedError'});
+    }
+    const prevSz = src ? (typeof src.driveSize==='number' ? src.driveSize : (src.bytes ? src.bytes.length : undefined)) : undefined;
+    const r=await PD.replace(a, o.id, blob, 'application/pdf', prevSz);
+    const mt = r && r.modifiedTime || null;
+    if(src){ if(mt) src.driveMtime=mt; src.driveSize=blob.size; src._overwriteOk=false; }
+    cachePut(originKey(o), blob, {mtime:mt});
   }
 }
 // edit permission for a device file: ask, but never hang; if the browser doesn't answer, let him pick the file in a save dialog
@@ -2934,7 +2946,7 @@ async function getWriteAccess(o){
   if(st==='granted') return true;
   return await new Promise(res=>{
     const s=document.createElement('div'); s.className='scrim';
-    s.innerHTML=`<div class="sheet"><h3>Save into “${esc(o.name)}”</h3><p class="muted">${st==='timeout'?'Edge didn’t answer the request to edit this file.':'Edge didn’t allow editing this file.'} Pick the same file in the next window and choose Replace. After that, saving works again.</p>
+    s.innerHTML=`<div class="sheet"><h3>Save into “${esc(o.name)}”</h3><p class="muted">${st==='timeout'?'Your browser didn’t answer the request to edit this file.':'Your browser didn’t allow editing this file.'} Pick the same file in the next window and choose Replace. After that, saving works again.</p>
       <div class="acts"><button class="btn primary" data-k="pick"><svg class="i"><use href="#i-save"/></svg>Pick the file to save into</button><button class="btn ghost" data-k="x" style="justify-content:center">Not now</button></div></div>`;
     document.body.appendChild(s);
     s.addEventListener('click', async ev=>{ const b=ev.target.closest('[data-k]'); if(ev.target!==s&&!b) return; s.remove(); if(!b||b.dataset.k!=='pick'){ res(false); return; }
@@ -2955,8 +2967,8 @@ function changedSheet(o){
   s.addEventListener('click', async ev=>{ const b=ev.target.closest('[data-k]'); if(ev.target!==s&&!b) return; s.remove(); if(!b) return; const k=b.dataset.k;
     const src=S.sources[S.pages[0].src];
     if(k==='mine'){ src._overwriteOk=true; S._asErr=null; if(canReplace()) doExport('pdf', S.pages, S.name, false, {kind:'replace', origin:o}); }
-    else if(k==='copy'){ S._asErr=null; S.autosave=false; openSave(); toast('Auto-save is paused for this file so the changed version stays as it is.',4200); }
-    else if(k==='theirs'){ try{ const f=await o.handle.getFile(); const t=curTab; S.rev=S.savedRev; resetDoc(); await addFiles([{file:f, origin:o}]); renderTabs(); }catch(e){ toast('Could not open it: '+(e.message||e)); } }
+    else if(k==='copy'){ S._asErr=null; S._pauseAutoSave=true; updateSaveState(); openSave(); toast('Auto-save is paused for this file so the changed version stays as it is.',4200); }
+    else if(k==='theirs'){ try{ let f; if(o.kind==='pd'){ const r=await within(PD.api(PD.acc(o.email),'files/'+o.id+'?alt=media',{raw:true}), 60000); f=new File([await r.blob()],o.name,{type:mimeOf(o.name)}); } else { f=await o.handle.getFile(); } S._pauseAutoSave=false; S.rev=S.savedRev; resetDoc(); await addFiles([{file:f, origin:o}]); renderTabs(); }catch(e){ toast('Could not open it: '+(e.message||e)); } }
   });
 }
 
@@ -2985,7 +2997,6 @@ document.addEventListener('keydown',e=>{
 /* ---------- init ---------- */
 const tl=lsGet('pdfdesk:tools',null); if(tl){ Object.assign(S.hl,tl.hl||{}); Object.assign(S.pen,tl.pen||{}); Object.assign(S.text,tl.text||{}); Object.assign(S.box,tl.box||{}); }
 updateSwatches(); checkResume(); renderHomeLists(); routeHash();
-window.addEventListener('resize',()=>{ if(S.view==='mark' && S.pages.length && !pinch){ /* keep zoom */ } });
 window.__pdfdesk = S; window.__pdfdeskDB = DB; // for debugging
 })();
 </script>
